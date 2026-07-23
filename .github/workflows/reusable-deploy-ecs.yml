@@ -1,0 +1,106 @@
+name: Deploy account-service to AWS
+
+on:
+  workflow_call:
+    inputs:
+      GITHUB_REGISTRY:
+        required: true
+        type: string
+      GITHUB_IMAGE_NAME:
+        required: true
+        type: string
+      GITHUB_IMAGE_TAG:
+        required: true
+        type: string
+      ENVIRONMENT:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+jobs:
+  aws-ecs-deploy:
+    name: Deploy ECR
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.ENVIRONMENT }}
+    steps:
+      - name: Log in to the GitHub Packages Registry
+        uses: docker/login-action@f054a8b539a109f9f41c372932f1ae047eff08c9
+        with:
+          registry: ${{ inputs.GITHUB_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@308628228c6076d7d7151787dbaac4fce901d75e
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_IAM_ROLE_ARN }}
+          role-session-name: account-service-deployment-session
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@5a88a04c91d5c6f97aae0d9be790e64d9b1d47b7
+
+      - name: Pull, tag, and push image to Amazon ECR
+        id: push-ecr
+        env:
+          GITHUB_IMAGE_WITH_TAG: ${{ format('{0}/{1}/{2}:{3}', inputs.GITHUB_REGISTRY, github.repository, inputs.GITHUB_IMAGE_NAME, inputs.GITHUB_IMAGE_TAG) }}
+          AWS_IMAGE_WITH_SHA_TAG: ${{ format('{0}:{1}', vars.IMAGE_REPOSITORY_URL, github.sha) }}
+          AWS_IMAGE_WITH_LATEST_TAG: ${{ format('{0}:latest', vars.IMAGE_REPOSITORY_URL) }}
+        run: |
+          docker pull ${GITHUB_IMAGE_WITH_TAG,,}
+          docker tag ${GITHUB_IMAGE_WITH_TAG,,} $AWS_IMAGE_WITH_SHA_TAG
+          docker push $AWS_IMAGE_WITH_SHA_TAG
+          docker tag ${GITHUB_IMAGE_WITH_TAG,,} $AWS_IMAGE_WITH_LATEST_TAG
+          docker push $AWS_IMAGE_WITH_LATEST_TAG
+
+      - name: Update ECS
+        id: ecs-update-service
+        env:
+          ECS_SERVICE_NAME: ${{ vars.ECS_SERVICE_NAME }}
+          ECS_CLUSTER_NAME: ${{ vars.ECS_CLUSTER_NAME }}
+          ECS_PREDEPLOY_TASK_DEFINITION_ARN: ${{ vars.ECS_PREDEPLOY_TASK_DEFINITION_ARN }}
+          ECS_PREDEPLOY_NETWORK_CONFIGURATION_SUBNETS: ${{ vars.ECS_PREDEPLOY_NETWORK_CONFIGURATION_SUBNETS }}
+          ECS_PREDEPLOY_NETWORK_CONFIGURATION_SECURITY_GROUPS: ${{ vars.ECS_PREDEPLOY_NETWORK_CONFIGURATION_SECURITY_GROUPS }}
+          ECS_PREDEPLOY_CONTAINER_NAME: ${{ vars.ECS_PREDEPLOY_CONTAINER_NAME }}
+        run: |
+          # Optional predeploy (migrate) task — skip when ARN is unset (no RDS yet)
+          if [ -n "${ECS_PREDEPLOY_TASK_DEFINITION_ARN}" ]; then
+            SUBNETS=${ECS_PREDEPLOY_NETWORK_CONFIGURATION_SUBNETS}
+            SUBNETS_ARRAY=(${SUBNETS//,/ })
+            if ((${#SUBNETS_ARRAY[@]} > 0)); then
+              SUBNET_JSON_BLOCK="\"${SUBNETS_ARRAY[0]}\""
+              for SUBNET in "${SUBNETS_ARRAY[@]:1}"; do
+                SUBNET_JSON_BLOCK="$SUBNET_JSON_BLOCK,\"$SUBNET\""
+              done
+            else
+              SUBNET_JSON_BLOCK=""
+            fi
+
+            SECURITY_GROUPS=${ECS_PREDEPLOY_NETWORK_CONFIGURATION_SECURITY_GROUPS}
+            SECURITY_GROUPS_ARRAY=(${SECURITY_GROUPS//,/ })
+            if ((${#SECURITY_GROUPS_ARRAY[@]} > 0)); then
+              SECURITY_GROUP_JSON_BLOCK="\"${SECURITY_GROUPS_ARRAY[0]}\""
+              for SECURITY_GROUP in "${SECURITY_GROUPS_ARRAY[@]:1}"; do
+                SECURITY_GROUP_JSON_BLOCK="$SECURITY_GROUP_JSON_BLOCK,\"$SECURITY_GROUP\""
+              done
+            else
+              SECURITY_GROUP_JSON_BLOCK=""
+            fi
+
+            PREDEPLOY_TASK_CREATION=$(aws ecs run-task \
+              --launch-type FARGATE \
+              --cluster ${ECS_CLUSTER_NAME} \
+              --task-definition ${ECS_PREDEPLOY_TASK_DEFINITION_ARN} \
+              --network-configuration "{ \"awsvpcConfiguration\" : {\"subnets\" : [$SUBNET_JSON_BLOCK], \"securityGroups\" : [$SECURITY_GROUP_JSON_BLOCK], \"assignPublicIp\" : \"DISABLED\"} }" \
+              --overrides "{ \"containerOverrides\" : [ { \"name\" : \"${ECS_PREDEPLOY_CONTAINER_NAME}\", \"command\" : [\"migrate\"] } ] }")
+            PREDEPLOY_TASK_ARN=$(jq -r '.tasks[0].taskArn' <<< $PREDEPLOY_TASK_CREATION)
+            aws ecs wait tasks-stopped --cluster ${ECS_CLUSTER_NAME} --tasks $PREDEPLOY_TASK_ARN
+          fi
+
+          aws ecs update-service --service ${ECS_SERVICE_NAME} --cluster ${ECS_CLUSTER_NAME} --force-new-deployment
+          aws ecs wait services-stable --service ${ECS_SERVICE_NAME} --cluster ${ECS_CLUSTER_NAME}

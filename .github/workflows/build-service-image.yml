@@ -1,0 +1,88 @@
+name: build - Build account-service ECS image (Docker)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      docker_target:
+        description: "Dockerfile target (development | staging | production)"
+        required: false
+        default: production
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      app_env:
+        description: "APP_ENV build arg (dev | tst | prd)"
+        required: false
+        default: prd
+        type: choice
+        options:
+          - dev
+          - tst
+          - prd
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ format('{0}/{1}', github.repository, 'account-service') }}
+  WORKING_DIRECTORY: .
+  DOCKERFILE_RELATIVE_PATH: Dockerfile
+  DOCKER_TARGET: ${{ inputs.docker_target || 'production' }}
+  APP_ENV: ${{ inputs.app_env || 'prd' }}
+
+jobs:
+  build-and-push-service-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup .env file
+        id: setup-env-file
+        run: |
+          cp .env.example .env
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@369eb591f429131d6889c46b94e711f089e6ca96
+        with:
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=,format=long
+
+      - name: Build and push Docker image
+        id: build-and-push
+        uses: docker/build-push-action@48aba3b46d1b1fec4febb7c5d0c644b249a11355
+        with:
+          context: ${{ env.WORKING_DIRECTORY }}
+          file: ${{ format('{0}/{1}', env.WORKING_DIRECTORY, env.DOCKERFILE_RELATIVE_PATH) }}
+          target: ${{ env.DOCKER_TARGET }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            NODE_ENV=production
+            APP_ENV=${{ env.APP_ENV }}
+            DEBUG=False
